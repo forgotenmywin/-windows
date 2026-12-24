@@ -1,5 +1,5 @@
 
-name: Windows noVNC - 360 Minutes
+name: Windows noVNC windows 10
 
 on:
   workflow_dispatch:

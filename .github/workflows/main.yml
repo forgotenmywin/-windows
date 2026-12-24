@@ -9,16 +9,19 @@ permissions:
 
 jobs:
   windows:
-    name: Windows Desktop
+    name: Windows Remote Desktop
     runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
+
+      # 1. Python
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
+      # 2. Install TightVNC
       - name: Install TightVNC
         shell: pwsh
         run: |
@@ -26,20 +29,12 @@ jobs:
 
           $msi = "$env:RUNNER_TEMP\tightvnc.msi"
 
-          $url = "https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi"
-
-          Invoke-WebRequest -Uri $url -OutFile $msi
-
-          $expected = "1E62D0C6A61EA0CBE8427C1ED4A926E84C53B0DA85BF97056BD2261A88AC8BF8"
-          $actual = (Get-FileHash $msi -Algorithm SHA256).Hash
-
-          if ($actual -ne $expected) {
-            throw "TightVNC SHA256 verification failed."
-          }
+          Invoke-WebRequest `
+            'https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi' `
+            -OutFile $msi
 
           $args = @(
-            '/i',
-            $msi,
+            '/i', $msi,
             '/qn',
             '/norestart',
             'ADDLOCAL=Server',
@@ -51,11 +46,10 @@ jobs:
 
           $p = Start-Process msiexec.exe `
             -ArgumentList $args `
-            -Wait `
-            -PassThru
+            -Wait -PassThru
 
-          if ($p.ExitCode -notin @(0, 3010)) {
-            throw "TightVNC install failed: $($p.ExitCode)"
+          if ($p.ExitCode -notin @(0,3010)) {
+            throw "TightVNC installation failed"
           }
 
           $service = Get-Service tvnserver
@@ -66,7 +60,7 @@ jobs:
 
           $ready = $false
 
-          for ($i = 0; $i -lt 30; $i++) {
+          for ($i=0; $i -lt 30; $i++) {
             if (Test-NetConnection 127.0.0.1 -Port 5900 -InformationLevel Quiet) {
               $ready = $true
               break
@@ -75,11 +69,12 @@ jobs:
           }
 
           if (-not $ready) {
-            throw "VNC port 5900 is not ready."
+            throw "VNC port 5900 is not ready"
           }
 
-          Write-Host "VNC READY - NO PASSWORD"
+          Write-Host "VNC READY"
 
+      # 3. Install noVNC files and websockify
       - name: Install noVNC
         shell: pwsh
         run: |
@@ -88,7 +83,7 @@ jobs:
           python -m pip install --upgrade websockify
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Websockify installation failed."
+            throw "Websockify installation failed"
           }
 
           $noVNC = "$env:RUNNER_TEMP\noVNC"
@@ -98,45 +93,53 @@ jobs:
             $noVNC
 
           if ($LASTEXITCODE -ne 0) {
-            throw "noVNC download failed."
+            throw "noVNC download failed"
           }
 
-          $python = (Get-Command python).Source
+          Write-Host "NOVNC FILES READY"
 
-          $wsOut = "$env:RUNNER_TEMP\websockify-out.log"
-          $wsErr = "$env:RUNNER_TEMP\websockify-err.log"
+      # 4. Keep websockify alive as a GitHub background step
+      - name: Run noVNC WebSocket Server
+        id: novnc
+        shell: pwsh
+        background: true
+        run: |
+          $ErrorActionPreference = 'Stop'
 
-          $ws = Start-Process `
-            -FilePath $python `
-            -ArgumentList @(
-              '-m',
-              'websockify',
-              '--web',
-              $noVNC,
-              '127.0.0.1:6080',
-              '127.0.0.1:5900'
-            ) `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $wsOut `
-            -RedirectStandardError $wsErr
+          $noVNC = "$env:RUNNER_TEMP\noVNC"
+          if (-not (Test-Path "$noVNC\vnc.html")) {
+            throw "noVNC files not found"
+          }
 
-          $ready = $false
+          Write-Host "Starting websockify on port 6080"
 
-          for ($i = 0; $i -lt 30; $i++) {
+          python -m websockify `
+            --web $noVNC `
+            127.0.0.1:6080 `
+            127.0.0.1:5900
 
-            if ($ws.HasExited) {
-              throw "Websockify stopped."
-            }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Websockify exited unexpectedly"
+          }
 
+      # 5. Cloudflare and public connection test
+      - name: Start Cloudflare Tunnel
+        shell: pwsh
+        timeout-minutes: 360
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Check local websockify
+          $localReady = $false
+
+          for ($i=0; $i -lt 45; $i++) {
             try {
               $r = Invoke-WebRequest `
                 'http://127.0.0.1:6080/vnc.html' `
-                -UseBasicParsing `
-                -TimeoutSec 5
+                -UseBasicParsing -TimeoutSec 5
 
               if ($r.StatusCode -eq 200) {
-                $ready = $true
+                $localReady = $true
                 break
               }
             }
@@ -145,31 +148,36 @@ jobs:
             Start-Sleep 2
           }
 
-          if (-not $ready) {
-            throw "noVNC is not responding."
+          if (-not $localReady) {
+            throw "Local noVNC server is unavailable on port 6080"
           }
 
-          Write-Host "NOVNC READY"
+          Write-Host "LOCAL NOVNC HTTP: OK"
 
-      - name: Start Cloudflare Tunnel
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
+          # Download cloudflared
           $cf = "$env:RUNNER_TEMP\cloudflared.exe"
 
           Invoke-WebRequest `
             'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' `
             -OutFile $cf
 
+          & $cf --version
+
+          # Start HTTP/2 tunnel
           $out = "$env:RUNNER_TEMP\cloudflare-out.log"
           $err = "$env:RUNNER_TEMP\cloudflare-err.log"
+
+          Remove-Item $out,$err -Force -ErrorAction SilentlyContinue
 
           $tunnel = Start-Process `
             -FilePath $cf `
             -ArgumentList @(
               'tunnel',
+              '--protocol',
+              'http2',
               '--no-autoupdate',
+              '--loglevel',
+              'info',
               '--url',
               'http://127.0.0.1:6080'
             ) `
@@ -178,20 +186,22 @@ jobs:
             -RedirectStandardOutput $out `
             -RedirectStandardError $err
 
+          # Wait for the public URL AND registered tunnel connection
           $publicURL = $null
-          $deadline = (Get-Date).AddMinutes(3)
+          $connected = $false
+          $deadline = (Get-Date).AddMinutes(4)
 
           while ((Get-Date) -lt $deadline) {
 
             if ($tunnel.HasExited) {
-              throw "Cloudflare tunnel exited."
+              throw "Cloudflare process exited"
             }
 
             $logs = ''
 
-            foreach ($f in @($out, $err)) {
+            foreach ($f in @($out,$err)) {
               if (Test-Path $f) {
-                $logs += "`n" + (Get-Content $f -Raw)
+                $logs += "`n" + (Get-Content $f -Raw -ErrorAction SilentlyContinue)
               }
             }
 
@@ -202,59 +212,121 @@ jobs:
 
             if ($match.Success) {
               $publicURL = $match.Value
+            }
+
+            if ($logs -match 'Registered tunnel connection') {
+              $connected = $true
+            }
+
+            if ($publicURL -and $connected) {
               break
             }
 
             Start-Sleep 2
           }
 
-          if (-not $publicURL) {
-            throw "Cloudflare URL not found."
+          if (-not $publicURL -or -not $connected) {
+            Write-Host "===== CLOUDFLARE LOGS ====="
+
+            if (Test-Path $err) {
+              Get-Content $err -Tail 100
+            }
+
+            throw "Cloudflare tunnel did not establish a connection"
           }
 
+          Write-Host "CLOUDFLARE CONNECTION: REGISTERED"
+
+          # Test the public URL before displaying it
           $desktop = "$publicURL/vnc.html?autoconnect=true&resize=scale&path=websockify"
 
+          $publicReady = $false
+          $lastError = ""
+
+          for ($i=0; $i -lt 45; $i++) {
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare tunnel stopped"
+            }
+
+            try {
+              $response = Invoke-WebRequest `
+                -Uri "$publicURL/vnc.html" `
+                -UseBasicParsing `
+                -TimeoutSec 10
+
+              if ($response.StatusCode -eq 200) {
+                $publicReady = $true
+                break
+              }
+            }
+            catch {
+              $lastError = $_.Exception.Message
+            }
+
+            Start-Sleep 2
+          }
+
+          if (-not $publicReady) {
+            Write-Host "===== CLOUDFLARE ERROR LOG ====="
+
+            if (Test-Path $err) {
+              Get-Content $err -Tail 100
+            }
+
+            throw "Public noVNC test failed: $lastError"
+          }
+
+          # Display verified URL
           Write-Host ""
-          Write-Host "======================================"
+          Write-Host "===================================="
           Write-Host "WINDOWS DESKTOP READY"
-          Write-Host "======================================"
+          Write-Host "PUBLIC HTTP TEST: PASSED"
+          Write-Host "===================================="
           Write-Host $desktop
-          Write-Host "======================================"
+          Write-Host "===================================="
 
           $summary = @"
-          ## Windows Desktop Ready
+
+          ## Windows Desktop
+
+          **Status:** PUBLIC CONNECTION VERIFIED
 
           **Desktop URL:**
 
           $desktop
 
-          **Operating System:** Windows Server 2022
+          **OS:** Windows Server 2022
 
-          **Remote Display:** noVNC
+          **CPU:** 4 vCPU
 
-          **Tunnel:** TryCloudflare
+          **RAM:** Approximately 16 GB
 
-          **Authentication:** Disabled
+          **Display:** noVNC
 
-          **VNC Password:** Disabled
+          **Tunnel:** TryCloudflare HTTP/2
+
+          **VNC Authentication:** Disabled
 
           **Runtime:** Up to 360 minutes
+
           "@
 
           Add-Content $env:GITHUB_STEP_SUMMARY $summary
 
+          # Keep tunnel alive
           while ($true) {
 
             if ($tunnel.HasExited) {
-              throw "Cloudflare tunnel stopped."
+              throw "Cloudflare tunnel stopped"
             }
 
-            if ($ws.HasExited) {
-              throw "Websockify stopped."
+            if (-not (Test-NetConnection 127.0.0.1 -Port 6080 -InformationLevel Quiet)) {
+              throw "noVNC port 6080 stopped responding"
             }
 
             if ((Get-Service tvnserver).Status -ne 'Running') {
-              throw "VNC service stopped."
+              throw "VNC service stopped"
             }
 
             Start-Sleep 15

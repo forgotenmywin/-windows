@@ -1,0 +1,227 @@
+name: Windows noVNC
+
+on:
+  workflow_dispatch:
+    inputs:
+      allowed_email:
+        description: Email for one-time login PIN
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Start Windows Desktop
+        shell: pwsh
+        env:
+          ALLOWED_EMAIL: ${{ inputs.allowed_email }}
+
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $email = $env:ALLOWED_EMAIL.Trim()
+
+          if ($email -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+            throw "Invalid email address"
+          }
+
+          # 1. Install TightVNC
+          $msi = "$env:RUNNER_TEMP\tightvnc.msi"
+
+          Invoke-WebRequest `
+            "https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi" `
+            -OutFile $msi -UseBasicParsing
+
+          $args = @(
+            '/i', $msi,
+            '/quiet',
+            '/norestart',
+            'ADDLOCAL=Server',
+            'SERVER_REGISTER_AS_SERVICE=1',
+            'SERVER_ADD_FIREWALL_EXCEPTION=0',
+            'SET_USEVNCAUTHENTICATION=1',
+            'VALUE_OF_USEVNCAUTHENTICATION=0'
+          )
+
+          $install = Start-Process msiexec.exe `
+            -ArgumentList $args -Wait -PassThru
+
+          if ($install.ExitCode -notin @(0, 3010)) {
+            throw "TightVNC installation failed"
+          }
+
+          Start-Service tvnserver
+
+          # Wait for VNC port
+          $ready = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            if (Test-NetConnection 127.0.0.1 -Port 5900 `
+                -InformationLevel Quiet) {
+              $ready = $true
+              break
+            }
+            Start-Sleep 2
+          }
+
+          if (-not $ready) {
+            throw "VNC server did not start"
+          }
+
+          # 2. Install noVNC and Websockify
+          python -m pip install --upgrade websockify
+
+          $noVNC = "$env:RUNNER_TEMP\noVNC"
+
+          git clone --depth 1 `
+            https://github.com/novnc/noVNC.git $noVNC
+
+          $python = (Get-Command python).Source
+
+          $wsOut = "$env:RUNNER_TEMP\websockify-out.log"
+          $wsErr = "$env:RUNNER_TEMP\websockify-err.log"
+
+          $ws = Start-Process $python `
+            -ArgumentList @(
+              '-m', 'websockify',
+              '--web', $noVNC,
+              '127.0.0.1:6080',
+              '127.0.0.1:5900'
+            ) `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $wsOut `
+            -RedirectStandardError $wsErr
+
+          # Wait for noVNC web server
+          $webReady = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            try {
+              Invoke-WebRequest `
+                'http://127.0.0.1:6080/vnc.html' `
+                -UseBasicParsing -TimeoutSec 5 | Out-Null
+
+              $webReady = $true
+              break
+            }
+            catch {
+              Start-Sleep 2
+            }
+          }
+
+          if (-not $webReady) {
+            throw "noVNC failed to start"
+          }
+
+          # 3. Download Cloudflare Tunnel
+          $cf = "$env:RUNNER_TEMP\cloudflared.exe"
+
+          Invoke-WebRequest `
+            'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' `
+            -OutFile $cf -UseBasicParsing
+
+          & $cf --version
+
+          # 4. Create protected Quick Tunnel
+          $cfOut = "$env:RUNNER_TEMP\cloudflare-out.log"
+          $cfErr = "$env:RUNNER_TEMP\cloudflare-err.log"
+
+          $tunnel = Start-Process $cf `
+            -ArgumentList @(
+              'tunnel',
+              '--no-autoupdate',
+              '--url', 'http://127.0.0.1:6080',
+              '--allowed-mail', $email
+            ) `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $cfOut `
+            -RedirectStandardError $cfErr
+
+          # 5. Find public URL
+          $url = $null
+          $deadline = (Get-Date).AddMinutes(3)
+
+          while ((Get-Date) -lt $deadline) {
+
+            $logs = ''
+
+            foreach ($file in @($cfOut, $cfErr)) {
+              if (Test-Path $file) {
+                $logs += "`n" + (Get-Content $file -Raw)
+              }
+            }
+
+            $match = [regex]::Match(
+              $logs,
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com'
+            )
+
+            if ($match.Success) {
+              $url = $match.Value
+              break
+            }
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare tunnel stopped"
+            }
+
+            Start-Sleep 2
+          }
+
+          if (-not $url) {
+            throw "Cloudflare URL not found"
+          }
+
+          $desktop = "$url/vnc.html?autoconnect=true&resize=scale&path=websockify"
+
+          # 6. Display connection information
+          $summary = @"
+          ## Windows Desktop
+
+          **noVNC URL:**
+
+          $desktop
+
+          **Authorized email:** $email
+
+          **Authentication:** One-time PIN sent by Cloudflare email.
+
+          **VNC password:** Disabled.
+
+          Stop the desktop by cancelling this workflow run.
+          "@
+
+          Add-Content $env:GITHUB_STEP_SUMMARY $summary
+
+          Write-Host "=================================="
+          Write-Host "WINDOWS DESKTOP READY"
+          Write-Host "URL: $desktop"
+          Write-Host "EMAIL: $email"
+          Write-Host "=================================="
+
+          # 7. Keep Windows alive
+          while ($true) {
+
+            if ($ws.HasExited) {
+              throw "Websockify stopped"
+            }
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare tunnel stopped"
+            }
+
+            Start-Sleep -Seconds 20
+          }
